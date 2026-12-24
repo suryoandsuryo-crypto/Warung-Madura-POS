@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { q, tx, applyMovement, audit, AppError, refNo, APP_TZ } from './db.js';
 import { signToken, authRequired, roles, scopeOutlet } from './auth.js';
+import { createAdmin, newSetupCode } from './bootstrap.js';
+import crypto from 'node:crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUSAT = 'ADMIN_PUSAT', OUTLET = 'ADMIN_OUTLET', KASIR = 'KASIR';
@@ -44,6 +46,42 @@ export function createApp() {
     const user = { id: u.id, username: u.username, full_name: u.full_name, role: u.role, outlet_id: u.outlet_id,
       outlet_name: u.outlet_name, outlet_code: u.outlet_code, can_adjust: u.can_adjust };
     res.json({ token: signToken(u), user });
+  }));
+
+  // ---------------- SETUP ADMIN PERTAMA ----------------
+  api.get('/setup/status', wrap(async (_req, res) => {
+    const n = (await q('SELECT COUNT(*)::int n FROM users')).rows[0].n;
+    res.json({ needsSetup: n === 0 });
+  }));
+
+  api.post('/setup', wrap(async (req, res) => {
+    const { code, password, full_name } = req.body || {};
+    if (!password || String(password).length < 8) throw new AppError(400, 'Kata sandi minimal 8 karakter');
+    const user = await tx(async (c) => {
+      await c.query('SELECT pg_advisory_xact_lock(7203391)');
+      if ((await c.query('SELECT COUNT(*)::int n FROM users')).rows[0].n > 0) throw new AppError(409, 'Akun admin sudah dibuat. Silakan masuk.');
+      const stored = (await c.query(`SELECT value FROM app_settings WHERE key='setup_code'`)).rows[0]?.value;
+      const given = String(code || '').trim().toUpperCase().replace(/\s+/g, '');
+      const ok = stored && given.length === stored.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(stored));
+      if (!ok) return null;
+      const id = await createAdmin(c, { password: String(password), fullName: String(full_name || '').trim() || 'Admin Pusat' });
+      return (await c.query('SELECT id, username, full_name, role, outlet_id, can_adjust FROM users WHERE id=$1', [id])).rows[0];
+    });
+    if (!user) {
+      // Kode salah: hitung percobaan; setelah 10 kali salah, kode diganti baru
+      await tx(async (c) => {
+        const f = (await c.query(`INSERT INTO app_settings (key,value) VALUES ('setup_fails','1')
+          ON CONFLICT (key) DO UPDATE SET value=(app_settings.value::int+1)::text RETURNING value::int AS n`)).rows[0].n;
+        if (f >= 10) {
+          await c.query(`UPDATE app_settings SET value=$1 WHERE key='setup_code'`, [newSetupCode()]);
+          await c.query(`DELETE FROM app_settings WHERE key='setup_fails'`);
+        }
+      });
+      throw new AppError(403, 'Kode setup salah');
+    }
+    req.user = user;
+    await audit(null, req, 'LOGIN', 'users', user.id, { setup: true });
+    res.status(201).json({ token: signToken(user), user });
   }));
 
   api.use(authRequired);
