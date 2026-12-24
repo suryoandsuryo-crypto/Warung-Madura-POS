@@ -13,7 +13,17 @@ export async function ensureReady() {
     // Satu transaksi + kunci per-transaksi: aman di pooler mode transaksi (Supabase/Neon)
     await c.query('BEGIN');
     await c.query('SELECT pg_advisory_xact_lock(7203391)'); // cegah dua fungsi menyiapkan bersamaan
-    await migrate(c);
+    // Pengaman: jangan pernah memasang tabel di database milik aplikasi lain
+    const hasSchema = (await c.query(`SELECT to_regclass('public.app_settings') IS NOT NULL AS ok`)).rows[0].ok;
+    if (!hasSchema) {
+      const other = (await c.query(
+        `SELECT string_agg(tablename, ', ' ORDER BY tablename) AS t, COUNT(*)::int AS n FROM pg_tables WHERE schemaname = 'public'`)).rows[0];
+      if (other.n > 0) {
+        throw new Error(`Database ini sudah berisi ${other.n} tabel aplikasi lain (${other.t.slice(0, 120)}). ` +
+          'Sambungkan proyek Vercel ke database Supabase khusus Warung Madura.');
+      }
+      await migrate(c);
+    }
     await c.query(`INSERT INTO app_settings (key, value) VALUES ('jwt_secret', $1) ON CONFLICT (key) DO NOTHING`, [crypto.randomBytes(48).toString('base64url')]);
     setSecret((await c.query(`SELECT value FROM app_settings WHERE key='jwt_secret'`)).rows[0].value);
     const users = (await c.query('SELECT COUNT(*)::int n FROM users')).rows[0].n;
